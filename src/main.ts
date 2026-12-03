@@ -9,6 +9,7 @@
 
 import { Notice, Plugin, normalizePath } from 'obsidian';
 import { WeaklogSettings } from './types';
+import { ApiKeyStorage, KeyProvider, settingsForDisk } from './security/apiKeyStorage';
 import { DEFAULT_SETTINGS, WeaklogSettingTab } from './settings';
 import { FileManager } from './managers/FileManager';
 import { CooldownManager } from './managers/CooldownManager';
@@ -74,88 +75,47 @@ export default class WeaklogPlugin extends Plugin {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
   }
 
-  /**
-   * Save settings to data.json
-   */
-  async saveSettings(): Promise<void> {
-    await this.saveData(this.settings);
+  private pendingSave = Promise.resolve();
+  private apiKeys = new ApiKeyStorage(async () => {
+    type LegacyStorage = { getSecret(id: string): string | null | Promise<string | null> };
+    const adapter = this.app.vault.adapter as typeof this.app.vault.adapter & { secretStorage?: LegacyStorage };
+    const id = 'weaklog-anthropic-api-key';
+    return (await adapter.secretStorage?.getSecret(id)) || this.app.secretStorage?.getSecret(id) || null;
+  });
+
+  private saveSettingsUpdate(update: () => Promise<Partial<WeaklogSettings>>): Promise<void> {
+    const save = this.pendingSave.then(async () => {
+      const patch = await update();
+      await this.saveData(settingsForDisk({ ...this.settings, ...patch }));
+      Object.assign(this.settings, patch);
+    });
+    this.pendingSave = save.catch(() => {});
+    return save;
   }
 
-  // ========================================================================
-  // Secure API Key Management
-  // ========================================================================
-
-  /**
-   * Get API key with priority-based approach:
-   * 1. Environment variable (WEAKLOG_API_KEY) - highest priority
-   * 2. Obsidian SecretStorage API - medium priority
-   * 3. data.json - lowest priority (fallback)
-   *
-   * @returns API key or null if not configured
-   */
-  async getApiKey(): Promise<string | null> {
-    // Priority 1: Check environment variable first
-    if (typeof process !== 'undefined' && process.env?.WEAKLOG_API_KEY) {
-      console.log('[Weaklog] Using API key from environment variable');
-      return process.env.WEAKLOG_API_KEY;
-    }
-
-    // Priority 2: Try SecretStorage if available
-    try {
-      const adapter = this.app.vault.adapter as any;
-      if (adapter.secretStorage) {
-        const key = await adapter.secretStorage.getSecret('weaklog-anthropic-api-key');
-        if (key) {
-          console.log('[Weaklog] Using API key from SecretStorage');
-          return key;
-        }
-      }
-    } catch (error) {
-      console.warn('[Weaklog] SecretStorage not available:', error);
-    }
-
-    // Priority 3: Fallback to settings data.json
-    if (this.settings.apiKey) {
-      console.log('[Weaklog] Using API key from settings (unencrypted)');
-      return this.settings.apiKey;
-    }
-
-    return null;
+  saveSettings(): Promise<void> {
+    return this.saveSettingsUpdate(async () => ({}));
   }
 
-  /**
-   * Save API key with secure storage preference:
-   * 1. Try SecretStorage first (if available)
-   * 2. Fallback to data.json with warning
-   *
-   * @param apiKey - The API key to save
-   */
-  async saveApiKey(apiKey: string): Promise<void> {
-    // Try SecretStorage first
-    try {
-      const adapter = this.app.vault.adapter as any;
-      if (adapter.secretStorage) {
-        await adapter.secretStorage.setSecret('weaklog-anthropic-api-key', apiKey);
+  saveApiKey(provider: KeyProvider, key: string): Promise<void> {
+    return this.saveSettingsUpdate(() => this.apiKeys.changeKey(this.settings, provider, key));
+  }
 
-        // Clear from data.json if migrating from old storage
-        if (this.settings.apiKey) {
-          this.settings.apiKey = '';
-          await this.saveSettings();
-        }
+  setApiKeyEncryption(enabled: boolean): Promise<void> {
+    return this.saveSettingsUpdate(() => this.apiKeys.changeMode(this.settings, enabled));
+  }
 
-        new Notice('🔒 API key saved securely (SecretStorage)');
-        console.log('[Weaklog] API key saved to SecretStorage');
-        return;
-      }
-    } catch (error) {
-      console.warn('[Weaklog] Could not use SecretStorage:', error);
-    }
+  getEnvironmentApiKey(): string | undefined {
+    return typeof process !== 'undefined' ? process.env?.WEAKLOG_API_KEY : undefined;
+  }
 
-    // Fallback to data.json with warning
-    this.settings.apiKey = apiKey;
-    await this.saveSettings();
-    new Notice('⚠️ API key saved (unencrypted). For better security, use environment variable WEAKLOG_API_KEY');
-    console.log('[Weaklog] API key saved to data.json (unencrypted)');
+  async getStoredApiKey(provider: KeyProvider) {
+    await this.pendingSave;
+    return this.apiKeys.read(this.settings, provider);
+  }
+
+  async getApiKey(provider: KeyProvider): Promise<string | null> {
+    return this.getEnvironmentApiKey() || (await this.getStoredApiKey(provider))?.value || null;
   }
 
   /**
@@ -164,8 +124,7 @@ export default class WeaklogPlugin extends Plugin {
    *
    * Priority for API keys:
    * 1. Environment variable WEAKLOG_API_KEY (highest priority)
-   * 2. Provider-specific settings (anthropicApiKey, openaiApiKey, etc.)
-   * 3. Legacy apiKey field (Anthropic only)
+   * 2. Provider-specific stored key, including legacy Anthropic storage
    *
    * @returns Configured and initialized LLMClient
    * @throws Error if provider not configured or API key missing
@@ -173,16 +132,11 @@ export default class WeaklogPlugin extends Plugin {
   async getLLMClient(): Promise<LLMClient> {
     const provider = this.settings.llmProvider;
 
-    // Check environment variable first (universal for all providers)
-    const envKey = typeof process !== 'undefined' && process.env?.WEAKLOG_API_KEY
-      ? process.env.WEAKLOG_API_KEY
-      : null;
-
     let llmClient: LLMClient;
 
     switch (provider) {
       case 'anthropic': {
-        const apiKey = envKey || this.settings.anthropicApiKey || this.settings.apiKey;
+        const apiKey = await this.getApiKey('anthropic');
         if (!apiKey) {
           throw new Error('Anthropic API key not configured. Please set WEAKLOG_API_KEY environment variable or configure in settings.');
         }
@@ -194,7 +148,7 @@ export default class WeaklogPlugin extends Plugin {
       }
 
       case 'openai': {
-        const apiKey = envKey || this.settings.openaiApiKey;
+        const apiKey = await this.getApiKey('openai');
         if (!apiKey) {
           throw new Error('OpenAI API key not configured. Please set WEAKLOG_API_KEY environment variable or configure in settings.');
         }
@@ -206,7 +160,7 @@ export default class WeaklogPlugin extends Plugin {
       }
 
       case 'gemini': {
-        const apiKey = envKey || this.settings.geminiApiKey;
+        const apiKey = await this.getApiKey('gemini');
         if (!apiKey) {
           throw new Error('Gemini API key not configured. Please set WEAKLOG_API_KEY environment variable or configure in settings.');
         }
@@ -232,12 +186,6 @@ export default class WeaklogPlugin extends Plugin {
 
     // Initialize the client
     llmClient.initialize();
-
-    if (envKey) {
-      console.log(`[Weaklog] Using ${provider} provider with environment variable WEAKLOG_API_KEY`);
-    } else {
-      console.log(`[Weaklog] Using ${provider} provider with settings-based configuration`);
-    }
 
     return llmClient;
   }
