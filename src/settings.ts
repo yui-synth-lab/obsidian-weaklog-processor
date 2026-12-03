@@ -1,15 +1,11 @@
 /**
  * Settings system for Obsidian Weaklog Processor
- *
- * Implements multi-tier secure API key storage:
- * 1. Environment variable (highest priority, most secure)
- * 2. Obsidian SecretStorage API (medium priority)
- * 3. data.json fallback (lowest priority, with security warnings)
  */
 
 import { App, Notice, PluginSettingTab, Setting } from 'obsidian';
 import type WeaklogPlugin from './main';
-import { WeaklogSettings, SecurityStorageMethod } from './types';
+import { WeaklogSettings } from './types';
+import type { KeyProvider } from './security/apiKeyStorage';
 import { LLMClient } from './llm/LLMClient';
 
 // ============================================================================
@@ -21,7 +17,7 @@ import { LLMClient } from './llm/LLMClient';
  * Used on first install or when settings are reset
  */
 export const DEFAULT_SETTINGS: WeaklogSettings = {
-  apiKey: '',
+  enableEncryption: false,
   defaultCooldownDays: 7,
   weaklogFolderPath: 'Weaklog',
   model: 'claude-sonnet-4-5',
@@ -31,9 +27,6 @@ export const DEFAULT_SETTINGS: WeaklogSettings = {
 
   // Multi-provider defaults
   llmProvider: 'anthropic',
-  anthropicApiKey: '',
-  openaiApiKey: '',
-  geminiApiKey: '',
   ollamaEndpoint: 'http://localhost:11434',
 };
 
@@ -87,10 +80,25 @@ export class WeaklogSettingTab extends PluginSettingTab {
     // Conditional fields based on provider
     const provider = this.plugin.settings.llmProvider;
 
+    new Setting(containerEl)
+      .setName('Encrypt API keys')
+      .setDesc('Protects keys in data.json on this device. Turning this off writes stored keys in plain text. Synced encrypted keys may need to be re-entered on another device.')
+      .addToggle(toggle => toggle
+        .setValue(this.plugin.settings.enableEncryption)
+        .onChange(async enabled => {
+          toggle.setDisabled(true);
+          try {
+            await this.plugin.setApiKeyEncryption(enabled);
+          } catch {
+            new Notice('Could not change API key encryption. Check that your stored keys can be opened on this device.');
+          } finally {
+            if (toggle.toggleEl.isConnected) this.display();
+          }
+        }));
+
     // Cloud providers: API key input
     if (provider === 'anthropic' || provider === 'openai' || provider === 'gemini') {
-      // Security status indicator
-      this.addSecurityStatus(containerEl);
+      const status = new Setting(containerEl).setName('API Key Storage');
 
       // Provider-specific API key field
       const keyFieldName = provider === 'anthropic' ? 'Anthropic API Key' :
@@ -105,32 +113,22 @@ export class WeaklogSettingTab extends PluginSettingTab {
                                  provider === 'openai' ? 'sk-...' :
                                  'AIza...';
 
-      const currentKey = provider === 'anthropic' ? (this.plugin.settings.anthropicApiKey || this.plugin.settings.apiKey) :
-                        provider === 'openai' ? this.plugin.settings.openaiApiKey :
-                        this.plugin.settings.geminiApiKey;
-
       new Setting(containerEl)
         .setName(keyFieldName)
         .setDesc(keyFieldDesc)
-        .addText((text) => {
-          text
-            .setPlaceholder(keyFieldPlaceholder)
-            .setValue(currentKey || '')
-            .onChange(async (value) => {
-              const trimmedValue = value.trim();
-              if (provider === 'anthropic') {
-                await this.plugin.saveApiKey(trimmedValue);
-                this.plugin.settings.anthropicApiKey = trimmedValue;
-              } else if (provider === 'openai') {
-                this.plugin.settings.openaiApiKey = trimmedValue;
-              } else if (provider === 'gemini') {
-                this.plugin.settings.geminiApiKey = trimmedValue;
-              }
-              await this.plugin.saveSettings();
-            });
-
-          // Mask API key for security
+        .addText(text => {
+          text.setPlaceholder(keyFieldPlaceholder).setDisabled(true);
           text.inputEl.type = 'password';
+          void this.loadStoredKey(provider, status, value => text.setValue(value))
+            .finally(() => text.setDisabled(false));
+          text.onChange(async value => {
+            try {
+              await this.plugin.saveApiKey(provider, value.trim());
+              await this.loadStoredKey(provider, status);
+            } catch {
+              new Notice('Could not save the API key.');
+            }
+          });
         });
     }
 
@@ -167,50 +165,7 @@ export class WeaklogSettingTab extends PluginSettingTab {
             button.setDisabled(true);
 
             try {
-              // Get configuration based on provider
-              let llmClient: LLMClient;
-
-              if (provider === 'anthropic') {
-                const apiKey = this.plugin.settings.anthropicApiKey || this.plugin.settings.apiKey;
-                if (!apiKey) {
-                  new Notice('⚠️ No API key configured', 5000);
-                  return;
-                }
-                llmClient = LLMClient.createFromConfig('anthropic', {
-                  apiKey,
-                  model: this.plugin.settings.model,
-                });
-              } else if (provider === 'openai') {
-                const apiKey = this.plugin.settings.openaiApiKey;
-                if (!apiKey) {
-                  new Notice('⚠️ No OpenAI API key configured', 5000);
-                  return;
-                }
-                llmClient = LLMClient.createFromConfig('openai', {
-                  apiKey,
-                  model: this.plugin.settings.model,
-                });
-              } else if (provider === 'gemini') {
-                const apiKey = this.plugin.settings.geminiApiKey;
-                if (!apiKey) {
-                  new Notice('⚠️ No Gemini API key configured', 5000);
-                  return;
-                }
-                llmClient = LLMClient.createFromConfig('gemini', {
-                  apiKey,
-                  model: this.plugin.settings.model,
-                });
-              } else if (provider === 'ollama') {
-                const endpoint = this.plugin.settings.ollamaEndpoint || 'http://localhost:11434';
-                llmClient = LLMClient.createFromConfig('ollama', {
-                  endpoint,
-                  model: this.plugin.settings.model,
-                });
-              } else {
-                new Notice('⚠️ Unknown provider', 5000);
-                return;
-              }
-
+              const llmClient = await this.plugin.getLLMClient();
               await llmClient.testConnection();
               new Notice('✓ Connection successful!', 3000);
             } catch (error) {
@@ -427,82 +382,23 @@ export class WeaklogSettingTab extends PluginSettingTab {
       );
   }
 
-  /**
-   * Add security status indicator at top of API Configuration section
-   * Shows which storage method is currently active
-   */
-  private addSecurityStatus(containerEl: HTMLElement): void {
-    const statusContainer = containerEl.createDiv('weaklog-security-status');
-    statusContainer.style.padding = '8px 12px';
-    statusContainer.style.marginBottom = '16px';
-    statusContainer.style.backgroundColor = 'var(--background-secondary)';
-    statusContainer.style.borderRadius = '4px';
-    statusContainer.style.display = 'flex';
-    statusContainer.style.alignItems = 'center';
-    statusContainer.style.gap = '8px';
-
-    const method = this.getStorageMethod();
-    const icon = this.getSecurityIcon(method);
-    const text = this.getSecurityText(method);
-
-    statusContainer.createEl('span', { text: icon });
-    statusContainer.createEl('span', {
-      text: `API Key Storage: ${text}`,
-    });
-  }
-
-  /**
-   * Determine which storage method is currently active
-   */
-  private getStorageMethod(): SecurityStorageMethod {
-    // Check environment variable
-    if (typeof process !== 'undefined' && process.env?.WEAKLOG_API_KEY) {
-      return 'environment';
-    }
-
-    // Check if SecretStorage has the key
+  private async loadStoredKey(provider: KeyProvider, status: Setting, setValue?: (value: string) => void) {
+    const environment = this.plugin.getEnvironmentApiKey();
     try {
-      const adapter = this.app.vault.adapter as any;
-      if (adapter.secretStorage) {
-        // Note: Can't check synchronously if key exists without reading it
-        // Assume 'secret' if SecretStorage is available and data.json is empty
-        if (!this.plugin.settings.apiKey && adapter.secretStorage) {
-          return 'secret';
-        }
-      }
-    } catch (error) {
-      // SecretStorage not available
-    }
-
-    // Fallback to data.json
-    return 'data';
-  }
-
-  /**
-   * Get icon for security status
-   */
-  private getSecurityIcon(method: SecurityStorageMethod): string {
-    switch (method) {
-      case 'environment':
-        return '🔒';
-      case 'secret':
-        return '🔒';
-      case 'data':
-        return '⚠️';
-    }
-  }
-
-  /**
-   * Get human-readable text for security status
-   */
-  private getSecurityText(method: SecurityStorageMethod): string {
-    switch (method) {
-      case 'environment':
-        return 'Environment Variable (Secure)';
-      case 'secret':
-        return 'SecretStorage API';
-      case 'data':
-        return 'Unencrypted (data.json)';
+      const stored = await this.plugin.getStoredApiKey(provider);
+      const labels = {
+        safeStorage: 'OS-protected encryption',
+        'aes-gcm': 'Device-local AES-GCM encryption',
+        data: 'Unencrypted (data.json)',
+        secret: 'Legacy SecretStorage',
+      };
+      const method = stored ? labels[stored.method] : 'No stored key';
+      status.setDesc(environment ? `WEAKLOG_API_KEY overrides the stored key. ${method}.` : method);
+      setValue?.(stored?.value ?? '');
+    } catch {
+      status.setDesc(environment
+        ? 'Using WEAKLOG_API_KEY. The stored key could not be opened on this device.'
+        : 'The stored key could not be opened on this device. Re-enter it to replace it.');
     }
   }
 

@@ -1,3 +1,5 @@
+import type { EncryptedKey, KeyProvider } from './security/apiKeyStorage';
+
 /**
  * Type definitions for Obsidian Weaklog Processor
  *
@@ -147,7 +149,6 @@ export interface WeaklogEntry {
 
 /**
  * Plugin configuration stored in data.json
- * Note: API key may be stored here (with security warnings) or in SecretStorage
  */
 export interface WeaklogSettings {
   /**
@@ -155,7 +156,11 @@ export interface WeaklogSettings {
    * @security Stored unencrypted in data.json - recommend environment variable
    * @deprecated Use provider-specific keys (anthropicApiKey, openaiApiKey, etc.)
    */
-  apiKey: string;
+  apiKey?: string;
+
+  enableEncryption: boolean;
+  encryptedApiKeys?: Partial<Record<KeyProvider, EncryptedKey>>;
+  ignoreLegacyAnthropicSecret?: boolean;
 
   /** Default cooldown period in days (1-365) */
   defaultCooldownDays: number;
@@ -235,15 +240,6 @@ export interface CooldownData {
 // ============================================================================
 // Utility Types
 // ============================================================================
-
-/**
- * Security storage method for API key
- * Used for display and logging purposes
- */
-export type SecurityStorageMethod =
-  | 'environment'  // Environment variable (most secure)
-  | 'secret'       // Obsidian SecretStorage API
-  | 'data';        // Unencrypted data.json (least secure)
 
 /**
  * LLM API call options
