@@ -77,15 +77,30 @@ export default class WeaklogPlugin extends Plugin {
 
   private pendingSave = Promise.resolve();
   private apiKeys = new ApiKeyStorage(async () => {
-    type LegacyStorage = { getSecret(id: string): string | null | Promise<string | null> };
+    type LegacyStorage = {
+      getSecret(id: string): string | null | Promise<string | null>;
+      setSecret?(id: string, value: string): void | Promise<void>;
+    };
     const adapter = this.app.vault.adapter as typeof this.app.vault.adapter & { secretStorage?: LegacyStorage };
     const id = 'weaklog-anthropic-api-key';
-    return (await adapter.secretStorage?.getSecret(id)) || this.app.secretStorage?.getSecret(id) || null;
+    for (const store of [adapter.secretStorage, this.app.secretStorage]) {
+      const value = await store?.getSecret(id);
+      if (value == null) continue;
+      return {
+        value,
+        save: async (replacement: string) => {
+          if (!store?.setSecret) throw new Error('Legacy SecretStorage is read-only.');
+          await store.setSecret(id, replacement);
+        },
+      };
+    }
+    return null;
   });
 
-  private saveSettingsUpdate(update: () => Promise<Partial<WeaklogSettings>>): Promise<void> {
+  private saveSettingsUpdate(update: () => Promise<Partial<WeaklogSettings> | undefined>): Promise<void> {
     const save = this.pendingSave.then(async () => {
       const patch = await update();
+      if (!patch) return;
       await this.saveData(settingsForDisk({ ...this.settings, ...patch }));
       Object.assign(this.settings, patch);
     });

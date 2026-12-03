@@ -20,7 +20,7 @@ function fixture(t, initial, native) {
   const path = join(dir, 'data.json');
   writeFileSync(path, JSON.stringify(initial));
   const deviceKeys = new Map();
-  const state = { blockSave: false, legacySecret: null, failLegacyRead: false };
+  const state = { blockSave: false, legacySecret: null, failLegacyRead: false, failLegacyWrite: false };
   const read = () => JSON.parse(readFileSync(path, 'utf8'));
 
   class Plugin {
@@ -31,6 +31,10 @@ function fixture(t, initial, native) {
             getSecret: async () => {
               if (state.failLegacyRead) throw new Error('Legacy read failed');
               return state.legacySecret;
+            },
+            setSecret: async (id, value) => {
+              if (state.failLegacyWrite) throw new Error('Legacy write failed');
+              state.legacySecret = value;
             },
           },
         },
@@ -145,6 +149,41 @@ test('legacy Anthropic sources remain readable and migrate without reviving dele
   await oldPlugin.setApiKeyEncryption(true);
   assertEncrypted(legacy.read());
   assert.equal(await (await legacy.restart()).getApiKey('anthropic'), 'legacy-data');
+});
+
+test('updates an active legacy Anthropic key in the same store without saving plaintext', async t => {
+  const app = fixture(t, {});
+  app.state.legacySecret = 'legacy-secret';
+  const plugin = await app.restart();
+  assert.equal((await plugin.getStoredApiKey('anthropic')).method, 'secret');
+
+  await plugin.saveApiKey('anthropic', 'replacement');
+  assert.equal(app.state.legacySecret, 'replacement');
+  assert.deepEqual(app.read(), {});
+  const reloaded = await app.restart();
+  assert.equal((await reloaded.getStoredApiKey('anthropic')).method, 'secret');
+  assert.equal(await reloaded.getApiKey('anthropic'), 'replacement');
+
+  app.state.failLegacyWrite = true;
+  await assert.rejects(reloaded.saveApiKey('anthropic', 'failed-replacement'), /Legacy write failed/);
+  assert.equal(await reloaded.getApiKey('anthropic'), 'replacement');
+  assert.deepEqual(app.read(), {});
+
+  app.state.failLegacyWrite = false;
+  await reloaded.saveApiKey('anthropic', '');
+  assert.equal(await (await app.restart()).getApiKey('anthropic'), null);
+  await reloaded.saveApiKey('anthropic', 'after-clearing');
+  assert.equal(app.state.legacySecret, 'after-clearing');
+  assert.deepEqual(app.read(), {});
+});
+
+test('stores a new Anthropic key in data.json when encryption is off', async t => {
+  const app = fixture(t, {});
+  const plugin = await app.restart();
+  await plugin.saveApiKey('anthropic', 'new-key');
+  assert.equal(app.read().anthropicApiKey, 'new-key');
+  assert.equal(app.state.legacySecret, null);
+  assert.equal((await (await app.restart()).getStoredApiKey('anthropic')).method, 'data');
 });
 
 test('failed migration or missing device key keeps the previous stored settings', async t => {

@@ -97,23 +97,20 @@ Weaklog/
 
 ### API Key Storage
 
-Weaklog Processor implements a **3-tier security approach** for API key storage:
+New API keys are stored unencrypted in the plugin's `data.json` by default. An
+existing Anthropic key loaded from legacy SecretStorage stays there when edited
+with encryption off.
 
-1. **Environment Variable** (Highest Security) - **Recommended**
-   - Set `WEAKLOG_API_KEY` environment variable
-   - Key never stored in vault files
-   - Ideal for sensitive environments
+Enable **Encrypt API keys** in the Weaklog Processor settings to migrate stored
+keys to encrypted entries in `data.json`. The plugin uses Electron's OS-backed
+safeStorage when available, or AES-GCM with a key in the app's local storage.
+Re-enter the API keys if another device or OS account cannot decrypt the synced
+entries, or if clearing local app data removes the AES-GCM key. Turning encryption
+off writes the stored keys back to `data.json` as plain text.
 
-2. **Obsidian SecretStorage API** (Medium Security)
-   - Uses Obsidian's built-in SecretStorage when available
-   - Automatically used if environment variable not set
-
-3. **data.json Fallback** (Lowest Security)
-   - Unencrypted storage in vault plugins folder
-   - Used only when other methods unavailable
-   - Warning displayed in settings
-
-**Security Status Indicator**: Settings UI shows which method is active (🔒 secure / ⚠️ unencrypted)
+**API Key Storage** in settings shows how the selected provider's key is stored.
+If set, `WEAKLOG_API_KEY` overrides the stored key at runtime without being
+written to `data.json`.
 
 ### Environment Variable Setup
 

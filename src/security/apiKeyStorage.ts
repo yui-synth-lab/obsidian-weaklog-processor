@@ -45,8 +45,13 @@ function fromBase64(value: string): Uint8Array<ArrayBuffer> {
 
 const keyId = 'weaklog-processor-aes-gcm-v1';
 
+interface LegacySecret {
+  value: string;
+  save(value: string): Promise<void>;
+}
+
 export class ApiKeyStorage {
-  constructor(private readonly readLegacySecret: () => Promise<string | null>) {}
+  constructor(private readonly findLegacySecret: () => Promise<LegacySecret | null>) {}
 
   private async nativeStorage() {
     try {
@@ -125,8 +130,8 @@ export class ApiKeyStorage {
     const value = settings[fields[provider]] || (provider === 'anthropic' ? settings.apiKey : '');
     if (value) return { value, method: 'data' } as const;
     if (provider === 'anthropic' && !settings.ignoreLegacyAnthropicSecret) {
-      const legacy = await this.readLegacySecret();
-      if (legacy) return { value: legacy, method: 'secret' } as const;
+      const legacy = await this.findLegacySecret();
+      if (legacy?.value) return { value: legacy.value, method: 'secret' } as const;
     }
     return null;
   }
@@ -151,7 +156,15 @@ export class ApiKeyStorage {
     settings.encryptedApiKeys = Object.keys(encrypted).length ? encrypted : undefined;
   }
 
-  async changeKey(settings: WeaklogSettings, provider: KeyProvider, value: string): Promise<Partial<WeaklogSettings>> {
+  async changeKey(settings: WeaklogSettings, provider: KeyProvider, value: string): Promise<Partial<WeaklogSettings> | undefined> {
+    if (provider === 'anthropic' && !settings.enableEncryption && !settings.ignoreLegacyAnthropicSecret &&
+        !settings.anthropicApiKey && !settings.apiKey) {
+      const legacy = await this.findLegacySecret();
+      if (legacy) {
+        await legacy.save(value);
+        return;
+      }
+    }
     const next: Partial<WeaklogSettings> = { encryptedApiKeys: settings.encryptedApiKeys };
     this.update(next, provider, await this.encode(settings.enableEncryption, value));
     return next;
